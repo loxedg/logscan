@@ -1,6 +1,8 @@
 # logscan
 
-A C++17 command-line tool for reviewing local OpenSSH and HTTP access logs. It reports bursts of failures, successful logins after repeated failures, unusual request patterns and bursts of HTTP 404s. Each finding is a lead to check against the original records. **Detection precision and recall have not been validated.**
+A C++17 command-line tool for reviewing local OpenSSH and HTTP access logs. It reports repeated authentication failures, SSH logins after failures, suspicious requests and bursts of HTTP 404s. Check each finding against the original records.
+
+[Measured precision and recall](TESTING.md#labeled-data) vary by dataset and by what counts as a detection. For example, logscan flagged 6 of 6 labeled clients in the LogAnalyzer sample but missed 45 of 330 labeled requests when each was scored in isolation. These tests do not establish production accuracy.
 
 ## Build and run
 
@@ -30,7 +32,7 @@ Use real file paths and a **new** JSON filename. `--demo` runs separately from f
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--threshold N` | Minimum SSH failures in a window | 5 |
+| `--threshold N` | SSH failure or HTTP login 401 threshold per window | 5 |
 | `--window N` | Sliding window in seconds | 300 |
 | `--max404 N` | Minimum HTTP 404s in a window | 20 |
 | `--syslog-year N` | Base year for timestamps without a year, from 1 to 9999 | 2000 |
@@ -54,8 +56,23 @@ Check the **unrecognized** count even on exit 0. Empty or wholly unrecognized in
 
 - **SSH failure burst (HIGH)** counts failures from one client IP against one logged server, across usernames. The peak includes both ends of the window. The listed users and failure total cover the whole group.
 - **SSH login after repeated failures (CRITICAL)** requires the threshold for the same server, client IP and case-sensitive username in `[login - window, login)`. All failures in the login second are excluded. Only the earliest qualifying login per client and server is shown. Confirm who signed in before drawing conclusions.
+- **SSH failures across accounts / Sustained SSH failures (MEDIUM)** flag slower patterns when there is no HIGH burst for the client and server. With defaults, the rules look for failures against 10 accounts in one hour, 25 failure records against at least three accounts over one to six hours, or failures for one account in 15 distinct seconds spanning 10 to 60 minutes. A stale service password can also cause repeated failures.
+- **HTTP login failures / HTTP login request burst (MEDIUM)** count POSTs per client to paths ending in `login`, `signin`, `login.php` or `wp-login.php` as the final component, allowing trailing slashes. With defaults, five 401 responses or 20 such POSTs of any status in five minutes trigger a review. Only one of these findings is shown. An access log alone rarely establishes whether a user signed in.
 - **Web request indicators (HIGH)** match selected URL, User-Agent and header patterns. A matched request counts at most once per category. The 2xx count gives context and never raises severity. A redirect, a custom error page or a successful response alone cannot establish what the server returned.
 - **HTTP 404 burst (MEDIUM)** counts responses per client, including repeated requests for the same path. Broken links and legitimate crawlers can cause a burst.
+
+### How custom thresholds affect longer windows
+
+Let `T` be `--threshold` and `W` be `--window` in seconds. All bounds below are inclusive.
+
+| Rule | Minimum evidence | Time window |
+| --- | --- | --- |
+| SSH across accounts | `max(10, 2*T)` distinct accounts | `12*W` |
+| SSH across accounts over a longer period | `max(25, 5*T)` failure records across at least three accounts | `72*W` with a span of at least `12*W` |
+| Sustained SSH for one account | `max(15, 3*T)` distinct failure seconds | `12*W` with a span of at least `2*W` |
+| HTTP login | `T` POSTs with status 401 or `max(20, 4*T)` POSTs of any status | `W` |
+
+For the three slower SSH checks, a repeated-message summary counts as one record. An accepted login resets the sequence and excludes failures in that second. The single-account check resets only for the same username. The first matching rule in table order wins for each client and server.
 
 ### Time and year boundaries
 

@@ -202,13 +202,56 @@ bool traversal(string_view target, string_view raw) {
     if (anyToken(target, {"/etc/passwd", "/etc/shadow", "/win.ini", "\\win.ini", "/proc/self",
                           "php://filter"})) return true;
     const auto query = target.find('?');
+    const auto firstSegment = target.find('/', 1);
     const bool encoded = contains(raw.substr(0, raw.find('?')), {"%2e", "%2E", "%2f", "%2F", "%25"});
     for (size_t p = 0; (p = target.find("..", p)) != string_view::npos; ++p) {
         if ((p == 0 || string_view("/\\=:?&").find(target[p - 1]) != string_view::npos) &&
             (p + 2 == target.size() || target[p + 2] == '/' || target[p + 2] == '\\')) {
-            if (p <= 1 || p > query || encoded || target[p - 1] == '\\' || target.substr(p, 5) == "../.." ||
+            // Keep traversal across the first route component, including a single alias escape.
+            if (p <= 1 || p - 1 == firstSegment || p > query || encoded ||
+                target[p - 1] == '\\' || target.substr(p, 5) == "../.." ||
                 target.substr(p, 5) == "..\\.." || target.substr(p, 3) == "..\\") return true;
         }
+    }
+    return false;
+}
+
+bool directoryFilter(string_view url) {
+    for (size_t pos = 0; (pos = url.find(")(", pos)) != string_view::npos; ++pos) {
+        auto next = url.substr(pos + 2, 96);
+        if (next.substr(0, 2) == "&(" || next.substr(0, 2) == "|(") next.remove_prefix(2);
+        const auto close = next.find(')');
+        if (close == string_view::npos) continue;
+        const auto filter = next.substr(0, close);
+        const auto eq = filter.find('=');
+        if (!eq || eq == string_view::npos || eq > 40) continue;
+        const auto key = filter.substr(0, eq);
+        if (key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") != string_view::npos) continue;
+        const auto before = url.substr(pos > 96 ? pos - 96 : 0, std::min(pos, size_t{96}));
+        const auto open = before.find_last_of('(');
+        if (filter.find('*') != string_view::npos || (pos && url[pos - 1] == '*') ||
+            (open != string_view::npos && before.find('=', open) != string_view::npos)) return true;
+    }
+    return false;
+}
+
+bool xpath(string_view url) {
+    const bool axis = contains(url, {"child::", "descendant::", "ancestor::", "parent::"});
+    const bool predicate = url.find('[') != string_view::npos && url.find(']') != string_view::npos;
+    const bool function = contains(url, {"position()", "node()", "text()", "local-name()", "last()"});
+    return (axis && (function || predicate)) ||
+           (predicate && function && contains(url, {" or ", " and ", "//"}));
+}
+
+bool serverInclude(string_view url) {
+    for (size_t pos = 0; (pos = url.find("<!--", pos)) != string_view::npos; ++pos) {
+        auto directive = url.substr(pos + 4);
+        skipSpaces(directive);
+        if (directive.empty() || directive.front() != '#') continue;
+        directive.remove_prefix(1);
+        skipSpaces(directive);
+        const auto name = directive.substr(0, directive.find_first_not_of("abcdefghijklmnopqrstuvwxyz"));
+        if (name == "exec" || name == "include") return true;
     }
     return false;
 }
@@ -281,7 +324,10 @@ void inspect(WebHost& host, Time time, int status, string_view method, string_vi
         add("Command execution");
     if (secret(path)) add("Secret probing");
     if (backupFile(path)) add("Backup or include file");
-    if (anyToken(url, {"<!--#exec", "<!--#include"})) add("Server-side include");
+    if (serverInclude(url)) add("Server-side include");
+    if (directoryFilter(url)) add("LDAP filter");
+    if (xpath(url)) add("XPath expression");
+    if (url.find('\0') != string::npos) add("Encoded null byte");
     if (arithmeticTemplate(url)) add("Template expression");
     auto endpoint = path;
     while (!endpoint.empty() && endpoint.back() == '/') endpoint.remove_suffix(1);

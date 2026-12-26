@@ -313,6 +313,14 @@ void webTests() {
     feed(volume, web("/doc.old.html") + web("/?q=%27+and+%27a%27%3D%27b") +
                  web("/?q=%3C%21--note--%3E") + web("http://example.old/index"));
     check(volume.finish().findings.empty(), "benign file, comparison, comment and host");
+    expect(web("/alias/../files/a.txt"), "Directory traversal x1");
+    expect(web("/?p=child::item[position()=1]"), "XPath expression x1");
+    expect(web("/?p=(team=test)(uid=*)"), "LDAP filter x1");
+    expect(web("/?q=x%2500y"), "Encoded null byte x1");
+    expect(web("/?q=%3C!--+%23include+item"), "Server-side include x1");
+    feed(volume, web("/alias/doc/../files/a.txt") + web("/?term=position()") +
+                 web("/?term=child::user") + web("/?p=(a)(b=c)") + web("/?note=%3C!--+hello"));
+    check(volume.finish().findings.empty(), "avoid isolated syntax matches");
     Analyzer comments;
     string unmatched = "/?q=";
     for (int i = 0; i < 100000; ++i) unmatched += "/*a";

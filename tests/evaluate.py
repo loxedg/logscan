@@ -229,8 +229,9 @@ def csic(directory, get_only):
                 yield combined(method, target), "anomalous" if name == "anomalous" else None
 
 
-def ecml(directory):
-    records = (directory / "ecml.txt").read_bytes().split(b"Start - Id: ")[1:]
+def ecml(directory, replica=False):
+    name = "replica.txt" if replica else "ecml.txt"
+    records = (directory / name).read_bytes().split(b"Start - Id: ")[1:]
     seen = set()
     for record in records:
         key, label, line, _ = record.split(b"\n", 3)
@@ -243,7 +244,21 @@ def ecml(directory):
         target = target.replace(b" ", b"%20").replace(b'"', b"%22").replace(b"\t", b"%09")
         tag = label[7:].decode("ascii")
         yield combined(method, target), None if tag == "Valid" else tag
-    check(len(seen) == 25612, "Unexpected ECML record count")
+    check(len(seen) == (24504 if replica else 25612), "Unexpected ECML record count")
+
+
+def replica_requests(directory):
+    # Match only what the CLI will see, without labels, request IDs, headers or bodies.
+    def identity(tail):
+        return tail.split(b'"', 2)[1].rsplit(b" ", 1)[0]
+
+    used = {identity(tail) for tail, _ in ecml(directory)}
+    used.update(identity(tail) for tail, _ in csic(directory, False))
+    for source_rows in (multi(directory), access(directory)):
+        used.update(identity(tail) for _, tail, _ in source_rows)
+    for tail, label in ecml(directory, replica=True):
+        if identity(tail) not in used:
+            yield tail, label
 
 
 def evaluate(exe, directory, split, breakdown=False):
@@ -261,6 +276,8 @@ def evaluate(exe, directory, split, breakdown=False):
         for name in ("scenarios", "extra"):
             yield ssh(exe, directory, name)
         yield request_scores(exe, "ecml", ecml(directory), breakdown)
+    if split in ("replica", "all"):
+        yield request_scores(exe, "ecml-unseen", replica_requests(directory), breakdown)
 
 
 def main():
@@ -268,7 +285,7 @@ def main():
     parser.add_argument("exe", type=Path)
     parser.add_argument("--data", type=Path, default=Path("work/corpora"))
     parser.add_argument("--download", action="store_true", help="Fetch missing pinned files and verify SHA-256")
-    parser.add_argument("--split", choices=("development", "control", "external", "all"), default="all")
+    parser.add_argument("--split", choices=("development", "control", "external", "replica", "all"), default="all")
     parser.add_argument("--breakdown", action="store_true", help="Print request count by label combination")
     args = parser.parse_args()
     prepare(args.data, args.download)
