@@ -95,7 +95,7 @@ void usage() {
     std::cout <<
         "logscan [options] FILE...    Use - for stdin, -- before dash-prefixed paths\n"
         "logscan --demo [options]     Analyze synthetic records only\n\n"
-        "  --threshold N       SSH failures per window (default 5)\n"
+        "  --threshold N       SSH or HTTP login failures per window (default 5)\n"
         "  --window N          Window in seconds (default 300)\n"
         "  --max404 N          HTTP 404s per window (default 20)\n"
         "  --syslog-year N     Base year for syslog (1..9999, default 2000)\n"

@@ -323,17 +323,59 @@ int peak(const Events& events, int window, Timestamp time, Weight weight) {
     return best;
 }
 
+// Events are ordered by account, then time, with successes first at a tied second.
+int sustainedFailures(const Config& cfg, const vector<Auth>& events, string& user) {
+    vector<Time> attempts;
+    size_t left = 0;
+    int best = 0;
+    string_view account;
+    Time accepted = 0;
+    bool haveAcceptance = false;
+    for (const auto& event : events) {
+        if (event.user != account || !event.failures) {
+            account = event.user;
+            attempts.clear();
+            left = 0;
+            haveAcceptance = !event.failures;
+            accepted = event.time;
+        }
+        // Summaries have only one known timestamp. They cannot establish a sustained pattern.
+        if (!event.failures || (haveAcceptance && event.time == accepted) ||
+            (!attempts.empty() && event.time == attempts.back())) continue;
+        attempts.push_back(event.time);
+        while (event.time - attempts[left] > 12 * cfg.window) ++left;
+        const int count = static_cast<int>(attempts.size() - left);
+        if (count > best && event.time - attempts[left] >= 2 * cfg.window) {
+            best = count;
+            user = clean(event.user, 32);
+        }
+    }
+    return best;
+}
+
 void analyzeSsh(const Config& cfg, const string& ip, const string& server,
                 vector<Auth>& events, vector<Finding>& results) {
     std::sort(events.begin(), events.end(), [](const Auth& a, const Auth& b) { return a.time < b.time; });
     const int burst = peak(events, cfg.window, [](const Auth& a) { return a.time; },
                            [](const Auth& a) { return a.failures; });
-    if (burst < cfg.threshold) return;
+    const int sustainedThreshold = std::max(15, 3 * cfg.threshold);
+    if (burst < cfg.threshold && events.size() < static_cast<size_t>(sustainedThreshold)) return;
 
     // Accepted logins sort first at a tied second. Failures then count only toward later seconds.
     std::sort(events.begin(), events.end(), [](const Auth& a, const Auth& b) {
         return std::tie(a.user, a.time, a.failures) < std::tie(b.user, b.time, b.failures);
     });
+    const string source = server.empty() ? "" : "Server: " + clean(server, 253) + "\n   ";
+    if (burst < cfg.threshold) {
+        string user;
+        const int count = sustainedFailures(cfg, events, user);
+        if (count >= sustainedThreshold) {
+            results.push_back({1, ip, "Sustained SSH failures", source + "User: " + user +
+                " | distinct failure seconds: " + std::to_string(count) +
+                " in " + std::to_string(12 * cfg.window) + "s"});
+        }
+        return;
+    }
     const Auth* login = nullptr;
     int beforeLogin = 0, failures = 0, pending = 0, names = 0;
     size_t left = 0;
@@ -360,7 +402,6 @@ void analyzeSsh(const Config& cfg, const string& ip, const string& server,
             beforeLogin = pending;
         }
     }
-    const string source = server.empty() ? "" : "Server: " + clean(server, 253) + "\n   ";
     results.push_back({2, ip, "SSH failure burst", source + "Failures: " + std::to_string(failures) +
         " | peak: " + std::to_string(burst) + "\n   Users: " + users});
     if (login) {
@@ -394,8 +435,15 @@ Report Analyzer::finish() {
             for (const auto& sample : h.samples) detail += "\n   " + sample;
             out.push_back({2, ip, "Web request indicators", std::move(detail)});
         }
-        std::sort(h.notFound.begin(), h.notFound.end());
-        const int burst = peak(h.notFound, cfg.window, [](Time t) { return t; }, [](Time) { return 1; });
+        const auto httpPeak = [&](vector<Time>& times) {
+            std::sort(times.begin(), times.end());
+            return peak(times, cfg.window, [](Time t) { return t; }, [](Time) { return 1; });
+        };
+        const int denied = httpPeak(h.deniedLogins);
+        if (denied >= cfg.threshold)
+            out.push_back({1, ip, "HTTP login failures", "Peak login POSTs with status 401: " +
+                           std::to_string(denied)});
+        const int burst = httpPeak(h.notFound);
         if (burst >= cfg.max404)
             out.push_back({1, ip, "HTTP 404 burst", "Peak 404s: " + std::to_string(burst) +
                 " | total requests: " + std::to_string(h.requests)});

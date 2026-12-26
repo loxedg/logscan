@@ -112,11 +112,79 @@ bool contains(string_view text, std::initializer_list<string_view> values) {
     return false;
 }
 
-bool traversal(string_view target) {
+bool unionQuery(string_view sql, bool comments) {
+    if (anyToken(sql, {"union select", "union all select"})) {
+        if (anyToken(sql, {"from", "null"}) || contains(sql, {"--", ","})) return true;
+        for (const string_view phrase : {"union select ", "union all select "}) {
+            for (size_t pos = 0; (pos = sql.find(phrase, pos)) != string_view::npos; ++pos) {
+                if (pos && word(sql[pos - 1])) continue;
+                const auto tail = sql.substr(pos + phrase.size());
+                if (!tail.empty() && string_view("*@0123456789'\"").find(tail.front()) != string_view::npos)
+                    return true;
+            }
+        }
+    }
+    if (!comments) return false;
+    // Block comments can separate tokens or split a single keyword into pieces.
+    for (size_t start = 0; (start = sql.find('u', start)) != string_view::npos; ++start) {
+        if (start && word(sql[start - 1])) continue;
+        for (const string_view phrase : {"unionselect", "unionallselect"}) {
+            size_t i = start;
+            size_t j = 0;
+            while (i < sql.size() && j < phrase.size()) {
+                if (sql[i] == ' ') { ++i; continue; }
+                if (sql[i++] != phrase[j]) break;
+                ++j;
+            }
+            if (j == phrase.size() && (i == sql.size() || !word(sql[i]))) return true;
+        }
+    }
+    return false;
+}
+
+bool shellCommand(string_view url) {
+    for (size_t i = 0; (i = url.find_first_of(";|&", i)) != string_view::npos; ++i) {
+        if (url[i] == '&' && (i == 0 || url[i - 1] != '&')) continue;
+        auto rest = url.substr(i + 1);
+        skipSpaces(rest);
+        const auto end = rest.find_first_of(" \t\r\n;&|");
+        const auto cmd = rest.substr(0, end);
+        if (cmd == "id" || cmd == "whoami") return true;
+        if (end != string_view::npos && (cmd == "cat" || cmd == "wget" || cmd == "curl" ||
+                                          cmd == "powershell")) return true;
+    }
+    return false;
+}
+
+bool arithmeticTemplate(string_view url) {
+    for (size_t pos = 0; (pos = url.find("{{", pos)) != string_view::npos; ++pos) {
+        auto rest = url.substr(pos + 2);
+        const auto operand = [&]() {
+            skipSpaces(rest);
+            const auto end = rest.find_first_not_of("0123456789");
+            if (!end || end == string_view::npos) return false;
+            rest.remove_prefix(end);
+            skipSpaces(rest);
+            return true;
+        };
+        if (operand() && !rest.empty() && rest.front() == '*') {
+            rest.remove_prefix(1);
+            if (operand() && rest.substr(0, 2) == "}}") return true;
+        }
+    }
+    return false;
+}
+
+bool traversal(string_view target, string_view raw) {
     if (anyToken(target, {"/etc/passwd", "/etc/shadow", "/win.ini", "\\win.ini", "/proc/self"})) return true;
+    const auto query = target.find('?');
+    const bool encoded = contains(raw.substr(0, raw.find('?')), {"%2e", "%2E", "%2f", "%2F", "%25"});
     for (size_t p = 0; (p = target.find("..", p)) != string_view::npos; ++p) {
         if ((p == 0 || string_view("/\\=:?&").find(target[p - 1]) != string_view::npos) &&
-            (p + 2 == target.size() || target[p + 2] == '/' || target[p + 2] == '\\')) return true;
+            (p + 2 == target.size() || target[p + 2] == '/' || target[p + 2] == '\\')) {
+            if (p <= 1 || p > query || encoded || target[p - 1] == '\\' || target.substr(p, 5) == "../.." ||
+                target.substr(p, 5) == "..\\.." || target.substr(p, 3) == "..\\") return true;
+        }
     }
     return false;
 }
@@ -128,7 +196,7 @@ bool secret(string_view path) {
         if (part == ".env" || part.substr(0, 5) == ".env." || part == ".git" || part == ".ssh" ||
             part == ".aws" || part == ".htpasswd" || part == "id_rsa" || part == "id_ed25519" ||
             part == "wp-config" || part.substr(0, 10) == "wp-config." || part == "phpmyadmin" ||
-            part == "server-status" || part == "backup.sql" || part == "dump.sql") return true;
+            part == "backup.sql" || part == "dump.sql") return true;
         if (end == string_view::npos) break;
         start = end + 1;
     }
@@ -137,12 +205,22 @@ bool secret(string_view path) {
 
 bool xss(string_view url) {
     if (anyToken(url, {"<script", "javascript:", "<svg", "<iframe"})) return true;
+    if (url.find('&') != string_view::npos) {
+        for (const string_view open : {"&lt;", "&#60;", "&#x3c;"}) {
+            for (size_t i = 0; (i = url.find(open, i)) != string_view::npos; ++i) {
+                const auto tag = url.substr(i + open.size());
+                for (const string_view name : {"script", "svg", "iframe"})
+                    if (tag.substr(0, name.size()) == name &&
+                        (tag.size() == name.size() || !word(tag[name.size()]))) return true;
+            }
+        }
+    }
     if (!contains(url, {"<", "\"", "'"})) return false;
     return anyToken(url, {"onerror=", "onload=", "onfocus=", "onmouseover=",
                           "onerror =", "onload =", "onfocus =", "onmouseover ="});
 }
 
-void inspect(WebHost& host, int status, string_view method, string_view target,
+void inspect(WebHost& host, Time time, int status, string_view method, string_view target,
              string_view referer, string_view agent) {
     const auto url = normalize(target, true);
     const auto path = string_view(url).substr(0, url.find_first_of("?#"));
@@ -153,18 +231,29 @@ void inspect(WebHost& host, int status, string_view method, string_view target,
         ++host.indicators[category];
         matched = true;
     };
-    if (anyToken(sql, {"union select", "union all select", "information_schema", "' or '1'='1", "or 1=1",
+    if (unionQuery(sql, url.find("/*") != string::npos) || contains(sql, {";drop table ", "; drop table "}) ||
+        anyToken(sql, {"information_schema", "' or '1'='1", "or 1=1",
                        "or 1 = 1", "sleep(", "benchmark(", "waitfor delay", "xp_cmdshell"}))
         add("SQL injection");
     if (xss(url)) add("XSS");
-    if (traversal(url)) add("Directory traversal");
+    if (traversal(url, target)) add("Directory traversal");
     constexpr string_view lookup = "${jndi:";
     if (anyToken(url, {"/bin/sh", "/bin/bash", "cmd.exe", "powershell.exe", "php://input", "allow_url_include"}) ||
-        contains(url, {"=powershell -", lookup, ";wget ", ";curl ", ";cat ", "|cat ", "$(id)", "`id`",
-                       ";powershell ", "|powershell "}) ||
+        contains(url, {"=powershell -", lookup, "$(id)", "`id`"}) || shellCommand(url) ||
         contains(ua, {lookup}) || contains(normalize(referer), {lookup}))
         add("Command execution");
     if (secret(path)) add("Secret probing");
+    if (arithmeticTemplate(url)) add("Template expression");
+    auto endpoint = path;
+    while (!endpoint.empty() && endpoint.back() == '/') endpoint.remove_suffix(1);
+    const auto base = endpoint.substr(endpoint.find_last_of('/') + 1);
+    const auto ext = base.find_last_of('.');
+    if (ext != string_view::npos && contains(path, {"/uploads/", "/upload/"}) &&
+        (base.substr(ext) == ".php" || base.substr(ext) == ".jsp" || base.substr(ext) == ".aspx" ||
+         base.substr(ext) == ".phtml")) add("Executable upload path");
+    if (method == "POST" && status == 401 &&
+        (base == "login" || base == "signin" || base == "login.php" || base == "wp-login.php"))
+        host.deniedLogins.push_back(time);
 
     constexpr string_view scanners[] = {"sqlmap", "nikto", "nuclei", "nmap", "masscan", "zgrab", "gobuster",
                                         "dirbuster", "wpscan", "ffuf", "acunetix", "feroxbuster"};
@@ -216,7 +305,7 @@ bool Analyzer::parseWeb(string_view line) {
     WebHost& h = web[ip];
     ++h.requests;
     if (status == 404) h.notFound.push_back(time);
-    inspect(h, status, method, target, referer, agent);
+    inspect(h, time, status, method, target, referer, agent);
     return true;
 }
 

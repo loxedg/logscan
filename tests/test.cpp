@@ -152,6 +152,38 @@ void sshTests() {
     Analyzer session;
     feed(session, "Dec 25 12:00:00 srv sshd-session[1]: Failed publickey for invalid user root from ::1 port 223\n");
     check(session.totals().failures == 1, "sshd-session public key");
+
+    auto series = [](int n, int spacing) {
+        string rows;
+        for (int i = 0; i < n; ++i) {
+            int secs = i * spacing;
+            auto pad = [](int k) { return (k < 10 ? "0" : "") + std::to_string(k); };
+            rows += auth("Dec 25 " + pad(secs / 3600) + ":" + pad(secs / 60 % 60) + ":" + pad(secs % 60));
+        }
+        return rows;
+    };
+    auto sustained = [](const string& rows) {
+        Analyzer a;
+        feed(a, rows);
+        return a.finish().findings;
+    };
+    const auto longRun = sustained(series(15, 240));
+    check(longRun.size() == 1 && longRun[0].level == 1 &&
+          longRun[0].title == "Sustained SSH failures", "slow failures");
+    check(sustained(series(14, 240)).empty(), "slow threshold minus one");
+    check(sustained(series(14, 240) + auth("Dec 25 01:00:00")).size() == 1, "inclusive sustained window");
+    check(sustained(series(14, 240) + auth("Dec 25 01:00:01")).empty(), "outside sustained window");
+    check(sustained(series(14, 240) + auth("Dec 25 00:56:00", false, "guest")).empty(), "slow account isolation");
+    check(sustained(series(15, 240) + auth("Dec 25 00:26:00", true)).empty(), "success breaks a slow run");
+    check(sustained(series(15, 240) + auth("Dec 25 00:28:00", true)).empty(), "ambiguous second breaks run");
+    check(sustained(series(15, 1)).size() == 1, "avoid duplicate burst alert");
+    check(sustained(series(14, 240) + auth("Dec 25 00:52:00")).empty(), "count distinct seconds");
+    Config strict;
+    strict.threshold = 6;
+    Analyzer highThreshold(strict);
+    feed(highThreshold, series(17, 200));
+    check(highThreshold.finish().findings.empty(), "sustained threshold scales with CLI");
+    check(sustained(auth("Dec 25 03:00:00", true)).empty(), "isolated night login");
     cfg.ignore.insert("192.0.2.1");
     check(count(start + start + end) == 0, "ignored host");
 }
@@ -209,6 +241,43 @@ void webTests() {
     Analyzer ignored(cfg);
     feed(ignored, web("/.env"));
     check(ignored.totals().web == 1 && !ignored.hostCount(), "ignored DNS host");
+    expect(web("/?v=%26lt%3Bscript%26gt%3B"), "XSS x1");
+    expect(web("/?v=%26%2360%3Bsvg%26gt%3B"), "XSS x1");
+    expect(web("/?a=4/**/un/**/ion/**/sel/**/ect/**/b"), "SQL injection x1");
+    expect(web("/?x=10%3Bdrop+table+example"), "SQL injection x1");
+    expect(web("/?v=1+union+select+2"), "SQL injection x1");
+    expect(web("/?template=%7B%7B23*19%7D%7D"), "Template expression x1");
+    expect(web("/?v=%26%26whoami"), "Command execution x1");
+    expect(web("/uploads/example.php?cmd=status"), "Executable upload path x1");
+    expect(web("/a/../../b"), "Directory traversal x1");
+    expect(web("/%2e%2e/readme"), "Directory traversal x1");
+    expect(web("/assets/%2e%2e/readme"), "Directory traversal x1");
+    Analyzer neutral;
+    feed(neutral, web("/?q=union+select+examples") + web("/help/a/../b.svg") +
+                  web("/server-status", "404") + web("/?v=%7B%7Bname%7D%7D") +
+                  web("/upload.php") + web("/uploads/profile.jpg") + web("/?v=&&whoami2") + web("/?x=1&&id=4"));
+    check(neutral.totals().web == 8 && neutral.finish().findings.empty(), "avoid benign matches");
+
+    auto login = [](string path, string status, string time) {
+        string row = web(path, status, "-", "-", "25/Dec/2026:" + time + " +0000");
+        row.replace(row.find("GET "), 3, "POST");
+        return row;
+    };
+    const auto denied = login("/login", "401", "00:00:00");
+    const auto four = denied + denied + denied + denied;
+    Analyzer loginBurst;
+    feed(loginBurst, four + login("/login?next=/home", "401", "00:05:00"));
+    const auto deniedResults = loginBurst.finish().findings;
+    check(deniedResults.size() == 1 && deniedResults[0].level == 1 &&
+          deniedResults[0].title == "HTTP login failures", "HTTP login threshold and window");
+    feed(loginBurst, four + login("/login", "401", "00:05:01") + login("/login", "200", "00:00:00") +
+                     login("/catalog", "401", "00:00:00") + web("/login", "401"));
+    check(loginBurst.finish().findings.empty(), "late, success, unrelated POST and GET");
+    Config custom;
+    custom.threshold = 2;
+    Analyzer customLimit(custom);
+    feed(customLimit, denied + login("/login/", "401", "00:00:01"));
+    check(customLimit.finish().findings.size() == 1, "custom login threshold");
     Analyzer comments;
     string unmatched = "/?q=";
     for (int i = 0; i < 100000; ++i) unmatched += "/*a";
