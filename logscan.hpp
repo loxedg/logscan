@@ -56,7 +56,7 @@ struct Auth {
 };
 
 struct WebHost {
-    vector<Time> notFound, deniedLogins;
+    vector<Time> notFound, deniedLogins, loginPosts;
     std::map<string, int> indicators;
     vector<string> samples;
     int requests = 0, matched2xx = 0;

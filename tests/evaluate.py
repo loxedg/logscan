@@ -32,7 +32,7 @@ def prepare(directory, download):
         missing = not path.exists()
         if missing and download:
             with urllib.request.urlopen(url, timeout=90) as response:
-                data = response.read(24 * 1024 * 1024)
+                data = response.read(48 * 1024 * 1024)
         else:
             data = path.read_bytes()
         check(hashlib.sha256(data).hexdigest() == entry["sha256"], "Checksum mismatch for " + name)
@@ -93,7 +93,16 @@ def source(record):
 
 def ssh(exe, directory, name):
     records = lines(directory / (name + ".log"))
-    if name == "warden":
+    if name == "scenarios":
+        meta = json.loads((directory / "scenarios.json").read_bytes())
+        check(all(row["label"] in ("benign", "attacker") for row in meta.values()), "Unknown SSH label")
+        truth = {ip: row["label"] == "attacker" for ip, row in meta.items()}
+        check({ip for ip in map(source, records) if ip} == truth.keys(), "Unexpected scenario sources")
+    elif name == "extra":
+        attacks = set(json.loads((directory / "extra.json").read_bytes())["attackers"])
+        truth = {ip: ip in attacks for ip in map(source, records) if ip}
+        check(attacks <= truth.keys(), "Missing SSH attacker")
+    elif name == "warden":
         meta = json.loads((directory / "warden.json").read_bytes())
         attacks = {s["src_ip"] for s in meta["scenarios"] if s["source"] == "ssh" and s["malicious"]}
         truth = {ip: ip in attacks for ip in map(source, records) if ip}
@@ -220,17 +229,38 @@ def csic(directory, get_only):
                 yield combined(method, target), "anomalous" if name == "anomalous" else None
 
 
+def ecml(directory):
+    records = (directory / "ecml.txt").read_bytes().split(b"Start - Id: ")[1:]
+    seen = set()
+    for record in records:
+        key, label, line, _ = record.split(b"\n", 3)
+        check(key.isdigit() and key not in seen and label.startswith(b"class: "), "Bad ECML label")
+        seen.add(key)
+        method, remainder = line.split(b" ", 1)
+        target, version = remainder.rsplit(b" ", 1)
+        check(version in (b"HTTP/1.0", b"HTTP/1.1") and target, "Bad ECML request line")
+        # Escape delimiters for the single quoted request field. Headers and bodies stay out.
+        target = target.replace(b" ", b"%20").replace(b'"', b"%22").replace(b"\t", b"%09")
+        tag = label[7:].decode("ascii")
+        yield combined(method, target), None if tag == "Valid" else tag
+    check(len(seen) == 25612, "Unexpected ECML record count")
+
+
 def evaluate(exe, directory, split, breakdown=False):
-    if split != "control":
+    if split in ("development", "all"):
         yield ssh(exe, directory, "standard")
         yield from web(exe, "multi", multi(directory), breakdown)
-    if split != "development":
+    if split in ("control", "all"):
         for name in ("evasive", "warden"):
             yield ssh(exe, directory, name)
         yield lab(exe, directory)
         yield from web(exe, "access", access(directory), breakdown)
         for name, only_get in [("csic", False), ("csic-get", True)]:
             yield request_scores(exe, name, csic(directory, only_get))
+    if split in ("external", "all"):
+        for name in ("scenarios", "extra"):
+            yield ssh(exe, directory, name)
+        yield request_scores(exe, "ecml", ecml(directory), breakdown)
 
 
 def main():
@@ -238,7 +268,7 @@ def main():
     parser.add_argument("exe", type=Path)
     parser.add_argument("--data", type=Path, default=Path("work/corpora"))
     parser.add_argument("--download", action="store_true", help="Fetch missing pinned files and verify SHA-256")
-    parser.add_argument("--split", choices=("development", "control", "all"), default="all")
+    parser.add_argument("--split", choices=("development", "control", "external", "all"), default="all")
     parser.add_argument("--breakdown", action="store_true", help="Print request count by label combination")
     args = parser.parse_args()
     prepare(args.data, args.download)

@@ -142,6 +142,29 @@ bool unionQuery(string_view sql, bool comments) {
     return false;
 }
 
+bool quotedComparison(string_view sql) {
+    for (size_t i = 0; (i = sql.find_first_of("'\"", i)) != string_view::npos; ++i) {
+        const char quote = sql[i];
+        auto rest = sql.substr(i + 1, 80);
+        if (rest.substr(0, 5) == " and ") rest.remove_prefix(5);
+        else if (rest.substr(0, 4) == " or ") rest.remove_prefix(4);
+        else continue;
+        if (rest.empty() || rest.front() != quote) continue;
+        rest.remove_prefix(1);
+        const auto end = rest.find(quote);
+        if (!end || end == string_view::npos) continue;
+        const auto lhs = rest.substr(0, end);
+        rest.remove_prefix(end + 1);
+        skipSpaces(rest);
+        if (rest.empty() || rest.front() != '=') continue;
+        rest.remove_prefix(1);
+        skipSpaces(rest);
+        if (!rest.empty() && rest.front() == quote && rest.substr(1, lhs.size()) == lhs &&
+            (rest.size() == lhs.size() + 1 || !word(rest[lhs.size() + 1]))) return true;
+    }
+    return false;
+}
+
 bool shellCommand(string_view url) {
     for (size_t i = 0; (i = url.find_first_of(";|&", i)) != string_view::npos; ++i) {
         if (url[i] == '&' && (i == 0 || url[i - 1] != '&')) continue;
@@ -176,7 +199,8 @@ bool arithmeticTemplate(string_view url) {
 }
 
 bool traversal(string_view target, string_view raw) {
-    if (anyToken(target, {"/etc/passwd", "/etc/shadow", "/win.ini", "\\win.ini", "/proc/self"})) return true;
+    if (anyToken(target, {"/etc/passwd", "/etc/shadow", "/win.ini", "\\win.ini", "/proc/self",
+                          "php://filter"})) return true;
     const auto query = target.find('?');
     const bool encoded = contains(raw.substr(0, raw.find('?')), {"%2e", "%2E", "%2f", "%2F", "%25"});
     for (size_t p = 0; (p = target.find("..", p)) != string_view::npos; ++p) {
@@ -187,6 +211,14 @@ bool traversal(string_view target, string_view raw) {
         }
     }
     return false;
+}
+
+bool backupFile(string_view path) {
+    const auto name = path.substr(path.find_last_of('/') + 1);
+    const auto dot = name.find_last_of('.');
+    if (dot == string_view::npos || dot == 0) return false;
+    const auto ext = name.substr(dot);
+    return ext == ".bak" || ext == ".old" || ext == ".inc" || ext == ".orig" || ext == ".swp";
 }
 
 bool secret(string_view path) {
@@ -223,7 +255,11 @@ bool xss(string_view url) {
 void inspect(WebHost& host, Time time, int status, string_view method, string_view target,
              string_view referer, string_view agent) {
     const auto url = normalize(target, true);
-    const auto path = string_view(url).substr(0, url.find_first_of("?#"));
+    auto path = string_view(url).substr(0, url.find_first_of("?#"));
+    if (path.substr(0, 7) == "http://" || path.substr(0, 8) == "https://") {
+        const auto slash = path.find('/', path.find(':') + 3);
+        path = slash == string_view::npos ? string_view{} : path.substr(slash);
+    }
     const auto sql = sqlText(url);
     const auto ua = normalize(agent);
     bool matched = false;
@@ -231,8 +267,9 @@ void inspect(WebHost& host, Time time, int status, string_view method, string_vi
         ++host.indicators[category];
         matched = true;
     };
-    if (unionQuery(sql, url.find("/*") != string::npos) || contains(sql, {";drop table ", "; drop table "}) ||
-        anyToken(sql, {"information_schema", "' or '1'='1", "or 1=1",
+    if (unionQuery(sql, url.find("/*") != string::npos) || quotedComparison(sql) ||
+        contains(sql, {";drop table ", "; drop table "}) ||
+        anyToken(sql, {"information_schema", "or 1=1",
                        "or 1 = 1", "sleep(", "benchmark(", "waitfor delay", "xp_cmdshell"}))
         add("SQL injection");
     if (xss(url)) add("XSS");
@@ -243,6 +280,8 @@ void inspect(WebHost& host, Time time, int status, string_view method, string_vi
         contains(ua, {lookup}) || contains(normalize(referer), {lookup}))
         add("Command execution");
     if (secret(path)) add("Secret probing");
+    if (backupFile(path)) add("Backup or include file");
+    if (anyToken(url, {"<!--#exec", "<!--#include"})) add("Server-side include");
     if (arithmeticTemplate(url)) add("Template expression");
     auto endpoint = path;
     while (!endpoint.empty() && endpoint.back() == '/') endpoint.remove_suffix(1);
@@ -251,9 +290,11 @@ void inspect(WebHost& host, Time time, int status, string_view method, string_vi
     if (ext != string_view::npos && contains(path, {"/uploads/", "/upload/"}) &&
         (base.substr(ext) == ".php" || base.substr(ext) == ".jsp" || base.substr(ext) == ".aspx" ||
          base.substr(ext) == ".phtml")) add("Executable upload path");
-    if (method == "POST" && status == 401 &&
-        (base == "login" || base == "signin" || base == "login.php" || base == "wp-login.php"))
-        host.deniedLogins.push_back(time);
+    if (method == "POST" &&
+        (base == "login" || base == "signin" || base == "login.php" || base == "wp-login.php")) {
+        host.loginPosts.push_back(time);
+        if (status == 401) host.deniedLogins.push_back(time);
+    }
 
     constexpr string_view scanners[] = {"sqlmap", "nikto", "nuclei", "nmap", "masscan", "zgrab", "gobuster",
                                         "dirbuster", "wpscan", "ffuf", "acunetix", "feroxbuster"};

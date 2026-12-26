@@ -184,6 +184,24 @@ void sshTests() {
     feed(highThreshold, series(17, 200));
     check(highThreshold.finish().findings.empty(), "sustained threshold scales with CLI");
     check(sustained(auth("Dec 25 03:00:00", true)).empty(), "isolated night login");
+    auto accounts = [](int n, int users, int minutes) {
+        string rows;
+        for (int i = 0; i < n; ++i) {
+            const auto pad = [](int k) { return (k < 10 ? "0" : "") + std::to_string(k); };
+            rows += auth("Dec 25 " + pad(i * minutes / 60) + ":" + pad(i * minutes % 60) + ":00",
+                         false, "u" + std::to_string(i % users));
+        }
+        return rows;
+    };
+    check(sustained(accounts(10, 10, 6)).at(0).title == "SSH failures across accounts",
+          "many accounts in one hour");
+    check(sustained(accounts(10, 9, 6)).empty(), "repeated name counted once");
+    check(sustained(accounts(10, 10, 7)).empty(), "account spread beyond window");
+    check(sustained(accounts(25, 3, 15)).at(0).level == 1, "six-hour sustained failures");
+    check(sustained(accounts(25, 2, 15)).empty(), "minimum account breadth");
+    check(sustained(accounts(25, 3, 16)).empty(), "limited long horizon");
+    check(sustained(accounts(25, 3, 15) + auth("Dec 25 03:00:00", true)).empty(),
+          "successful login interrupts multi-account sequence");
     cfg.ignore.insert("192.0.2.1");
     check(count(start + start + end) == 0, "ignored host");
 }
@@ -278,6 +296,23 @@ void webTests() {
     Analyzer customLimit(custom);
     feed(customLimit, denied + login("/login/", "401", "00:00:01"));
     check(customLimit.finish().findings.size() == 1, "custom login threshold");
+    Analyzer volume;
+    const auto post = login("/login", "200", "12:00:00");
+    for (int i = 0; i < 19; ++i) feed(volume, post);
+    check(volume.finish().findings.empty(), "HTTP volume threshold minus one");
+    for (int i = 0; i < 20; ++i) feed(volume, post);
+    const auto frequent = volume.finish().findings;
+    check(frequent.size() == 1 && frequent[0].level == 1 && frequent[0].title == "HTTP login request burst",
+          "login POST volume without assuming a login result");
+    for (int i = 0; i < 20; ++i) feed(volume, denied);
+    check(volume.finish().findings.size() == 1, "avoid double counting 401 burst");
+    expect(web("/settings.php.BAK"), "Backup or include file x1");
+    expect(web("/?p=php%3A%2F%2Ffilter/resource"), "Directory traversal x1");
+    expect(web("/?value=%3C%21--%23include+test"), "Server-side include x1");
+    expect(web("/?p=%27+and+%27a%27%3D%27a"), "SQL injection x1");
+    feed(volume, web("/doc.old.html") + web("/?q=%27+and+%27a%27%3D%27b") +
+                 web("/?q=%3C%21--note--%3E") + web("http://example.old/index"));
+    check(volume.finish().findings.empty(), "benign file, comparison, comment and host");
     Analyzer comments;
     string unmatched = "/?q=";
     for (int i = 0; i < 100000; ++i) unmatched += "/*a";
