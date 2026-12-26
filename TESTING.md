@@ -19,7 +19,9 @@ These limited checks exercise real formats and selected counts, not detection pr
 ## Practical run screenshots
 
 OpenSSH 2k sample:
+
 ![Complete OpenSSH sample report](openssh-test.png)
 
 NASA HTTP access-log sample:
+
 ![NASA sample report](nasa-test.png)
